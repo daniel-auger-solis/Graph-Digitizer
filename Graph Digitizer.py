@@ -1221,26 +1221,104 @@ class GraphDigitizer(tk.Tk):
             return es[name]
         return name
 
-    def _excel_interp_formula(self, points, cell_ref):
-        if len(points) < 2: return "Se necesitan ≥ 2 puntos"
+    # ── Detección de segmentos monotónicos ────────────────────────────────────
+    def _split_monotonic(self, points):
+        """
+        Divide la lista de puntos en segmentos donde X es estrictamente
+        monótono (creciente o decreciente).  Cada segmento es una sublista
+        de puntos que constituye una función Y=f(X) válida.
+        Devuelve lista de sublistas; cada sublista tiene ≥ 2 puntos.
+        """
+        if len(points) < 2:
+            return [list(points)]
+
+        segments = []
+        seg = [points[0], points[1]]
+        # dirección inicial: +1 creciente, -1 decreciente, 0 plano
+        dx0 = points[1].vx - points[0].vx
+        direction = (1 if dx0 > 0 else -1 if dx0 < 0 else 0)
+
+        for i in range(2, len(points)):
+            dx = points[i].vx - points[i-1].vx
+            new_dir = (1 if dx > 0 else -1 if dx < 0 else 0)
+
+            # Si cambia de dirección (y no era plano) → corte
+            if new_dir != 0 and direction != 0 and new_dir != direction:
+                segments.append(seg)
+                seg = [points[i-1], points[i]]   # compartir nodo frontera
+                direction = new_dir
+            else:
+                if new_dir != 0:
+                    direction = new_dir
+                seg.append(points[i])
+
+        segments.append(seg)
+        # Filtrar segmentos triviales (todos con el mismo X)
+        result = []
+        for s in segments:
+            xs = [p.vx for p in s]
+            if max(xs) - min(xs) > 1e-12:
+                result.append(s)
+        return result if result else [list(points)]
+
+    def _one_formula(self, pts, cell_ref):
+        """Genera una sola fórmula SI() anidada para una lista de puntos monotónicos."""
         sep = self._excel_sep()
         si  = self._excel_fn("IF")
-        pts = list(points)  # ya vienen en el orden deseado (no reordenar)
-        # Usar X como eje de referencia si está ordenado, si no igual funciona por tramos
+        # Ordenar por X para que los SI queden bien (el segmento ya es monótono)
+        pts_sorted = sorted(pts, key=lambda p: p.vx)
+
         def seg(i):
-            x1,y1 = pts[i].vx, pts[i].vy
-            x2,y2 = pts[i+1].vx, pts[i+1].vy
-            if abs(x2-x1) < 1e-12: return self._excel_num(y1)
-            m = (y2-y1)/(x2-x1); b = y1-m*x1
-            bfmt = f"+{self._excel_num(b)}" if b>=0 else self._excel_num(b)
+            x1, y1 = pts_sorted[i].vx,   pts_sorted[i].vy
+            x2, y2 = pts_sorted[i+1].vx, pts_sorted[i+1].vy
+            if abs(x2 - x1) < 1e-12:
+                return self._excel_num(y1)
+            m = (y2 - y1) / (x2 - x1)
+            b = y1 - m * x1
+            bfmt = f"+{self._excel_num(b)}" if b >= 0 else self._excel_num(b)
             return f"{self._excel_num(m)}*{cell_ref}{bfmt}"
-        # Construir SI anidados de izquierda a derecha
-        parts = [f"={si}({cell_ref}<={self._excel_num(pts[1].vx)}{sep}{seg(0)}"]
-        for i in range(1, len(pts)-1):
-            parts.append(f"{sep}{si}({cell_ref}<={self._excel_num(pts[i+1].vx)}{sep}{seg(i)}")
-        parts.append(f"{sep}{seg(len(pts)-2)}")
-        parts.append(")"*(len(pts)-1))
-        return parts[0]+"".join(parts[1:])
+
+        n = len(pts_sorted)
+        parts = [f"={si}({cell_ref}<={self._excel_num(pts_sorted[1].vx)}{sep}{seg(0)}"]
+        for i in range(1, n - 1):
+            parts.append(f"{sep}{si}({cell_ref}<={self._excel_num(pts_sorted[i+1].vx)}{sep}{seg(i)}")
+        parts.append(f"{sep}{seg(n - 2)}")
+        parts.append(")" * (n - 1))
+        return parts[0] + "".join(parts[1:])
+
+    def _excel_interp_formula(self, points, cell_ref):
+        """
+        Genera una o varias fórmulas Excel según si la curva es función o no.
+        Devuelve una cadena de texto lista para mostrar.
+        """
+        if len(points) < 2:
+            return "Se necesitan ≥ 2 puntos"
+
+        segments = self._split_monotonic(list(points))
+
+        if len(segments) == 1:
+            # Curva es función — una sola fórmula
+            return self._one_formula(segments[0], cell_ref)
+
+        # Curva no es función — múltiples tramos
+        lines = []
+        lines.append(
+            f"⚠  La curva no es función en X: se detectaron {len(segments)} tramo(s) con X único."
+        )
+        lines.append("")
+        for k, seg in enumerate(segments, 1):
+            xs = [p.vx for p in seg]
+            x_min, x_max = min(xs), max(xs)
+            lines.append(
+                f"— Tramo {k}  (X: {self._fmt(x_min)} → {self._fmt(x_max)},  {len(seg)} puntos)"
+            )
+            lines.append(self._one_formula(seg, cell_ref))
+            lines.append("")
+
+        lines.append(
+            "Copia la fórmula del tramo que necesites según el rango de X de tu caso."
+        )
+        return "\n".join(lines)
 
     def _excel_reg_formula(self, reg: Regression, cell_ref):
         if not reg.result: return "Sin resultado de regresión"
@@ -1278,32 +1356,85 @@ class GraphDigitizer(tk.Tk):
 
     def _formula_dialog(self, title, gen_fn):
         w = tk.Toplevel(self); w.title(title); w.configure(bg=PANEL); w.resizable(True,True)
-        w.minsize(540, 300)
-        tk.Label(w,text="Celda con el valor de X (ej. A2):",fg=TEXT,bg=PANEL,
-                 font=("Courier New",9)).pack(anchor="w",padx=16,pady=(14,2))
+        w.minsize(560, 340)
+
+        top = tk.Frame(w, bg=PANEL); top.pack(fill="x", padx=16, pady=(14,4))
+        tk.Label(top, text="Celda con el valor de X:", fg=TEXT, bg=PANEL,
+                 font=("Courier New",9)).pack(side="left")
         cell_var = tk.StringVar(value="A2")
-        cell_e = tk.Entry(w,textvariable=cell_var,width=10,bg=BG,fg=ACCENT,
-                           insertbackground=ACCENT,font=("Courier New",10),relief="flat",
-                           highlightthickness=1,highlightbackground=BORDER)
-        cell_e.pack(anchor="w",padx=16,pady=(0,8))
-        result_txt = tk.Text(w,bg=BG,fg=ACCENT3,font=("Courier New",9),
-                              relief="flat",wrap="word",height=9)
-        result_txt.pack(fill="both",expand=True,padx=16,pady=(0,4))
+        cell_e = tk.Entry(top, textvariable=cell_var, width=8, bg=BG, fg=ACCENT,
+                           insertbackground=ACCENT, font=("Courier New",10), relief="flat",
+                           highlightthickness=1, highlightbackground=BORDER)
+        cell_e.pack(side="left", padx=(8,0))
+        cell_e.focus_set(); cell_e.select_range(0,"end")
+
+        # Info label: indica si es 1 fórmula o múltiples
+        info_lbl = tk.Label(w, text="", fg=WARN, bg=PANEL,
+                             font=("Courier New",8), wraplength=520, justify="left")
+        info_lbl.pack(anchor="w", padx=16, pady=(0,4))
+
+        # Text area con scrollbar
+        txt_frame = tk.Frame(w, bg=PANEL); txt_frame.pack(fill="both", expand=True, padx=16, pady=(0,4))
+        result_txt = tk.Text(txt_frame, bg=BG, fg=ACCENT3, font=("Courier New",9),
+                              relief="flat", wrap="word", height=12,
+                              selectbackground=SEL, selectforeground=TEXT)
+        vsb = ttk.Scrollbar(txt_frame, orient="vertical", command=result_txt.yview)
+        result_txt.configure(yscrollcommand=vsb.set)
+        result_txt.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        # Tags de color para distinguir advertencia vs fórmula
+        result_txt.tag_config("warn",  foreground=WARN)
+        result_txt.tag_config("label", foreground=TDIM)
+        result_txt.tag_config("formula", foreground=ACCENT3)
+
         def refresh(*_):
-            formula = gen_fn(cell_var.get() or "A2")
+            content = gen_fn(cell_var.get() or "A2")
             result_txt.config(state="normal")
-            result_txt.delete("1.0","end"); result_txt.insert("1.0",formula)
+            result_txt.delete("1.0","end")
+
+            if content.startswith("⚠"):
+                # Múltiples tramos: colorear por partes
+                for line in content.splitlines():
+                    if line.startswith("⚠") or line.startswith("Copia"):
+                        result_txt.insert("end", line+"\n", "warn")
+                    elif line.startswith("—"):
+                        result_txt.insert("end", line+"\n", "label")
+                    elif line.startswith("="):
+                        result_txt.insert("end", line+"\n", "formula")
+                    else:
+                        result_txt.insert("end", line+"\n")
+                # Contar tramos para info_lbl
+                n_seg = content.count("— Tramo ")
+                info_lbl.config(
+                    text=f"⚠  Curva no biunívoca: se generaron {n_seg} fórmulas independientes.",
+                    fg=WARN)
+            else:
+                result_txt.insert("1.0", content, "formula")
+                info_lbl.config(text="✓  Curva válida como función — una sola fórmula.", fg=ACCENT3)
+
             result_txt.config(state="disabled")
-        cell_var.trace_add("write",lambda *_: refresh())
-        # También actualizar cuando cambia locale
-        self._excel_locale.trace_add("write",lambda *_: refresh())
+
+        cell_var.trace_add("write", lambda *_: refresh())
+        self._excel_locale.trace_add("write", lambda *_: refresh())
         refresh()
-        def copy_f():
+
+        def copy_all():
             w.clipboard_clear(); w.clipboard_append(result_txt.get("1.0","end-1c"))
-            self._set_status("Fórmula copiada al portapapeles")
-        btns = tk.Frame(w,bg=PANEL); btns.pack(fill="x",padx=16,pady=(4,12))
-        self._mkbtn(btns,"📋 Copiar",copy_f,ACCENT3).pack(side="left")
-        self._mkbtn(btns,"Cerrar",w.destroy,TDIM).pack(side="right")
+            self._set_status("Contenido copiado al portapapeles")
+
+        def copy_sel():
+            try:
+                sel = result_txt.get(tk.SEL_FIRST, tk.SEL_LAST)
+                w.clipboard_clear(); w.clipboard_append(sel)
+                self._set_status("Selección copiada al portapapeles")
+            except tk.TclError:
+                copy_all()
+
+        btns = tk.Frame(w, bg=PANEL); btns.pack(fill="x", padx=16, pady=(4,12))
+        self._mkbtn(btns,"📋 Copiar todo",  copy_all, ACCENT3).pack(side="left", padx=(0,4))
+        self._mkbtn(btns,"📋 Copiar selección", copy_sel, ACCENT).pack(side="left")
+        self._mkbtn(btns,"Cerrar", w.destroy, TDIM).pack(side="right")
 
     # ══════════════════════════════════════════════════════════════════════════
     # DIÁLOGO X,Y
